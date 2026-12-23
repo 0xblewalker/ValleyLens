@@ -1,0 +1,145 @@
+import ctypes as C
+from ctypes import wintypes as W
+from time import monotonic
+from threading import Event,Thread
+import tkinter as tk
+from windows_capture import WindowsCapture
+import cv2 as cv
+
+u=C.windll.user32
+u.SetProcessDPIAware()
+u.GetForegroundWindow.restype=W.HWND
+u.GetParent.restype=W.HWND
+u.GetParent.argtypes=[W.HWND]
+u.GetWindowRect.argtypes=[W.HWND,C.POINTER(W.RECT)]
+u.IsWindowVisible.argtypes=[W.HWND]
+u.IsIconic.argtypes=[W.HWND]
+u.GetWindowTextW.argtypes=[W.HWND,W.LPWSTR,C.c_int]
+u.GetClassNameW.argtypes=[W.HWND,W.LPWSTR,C.c_int]
+
+def pointer(pos):
+    p=W.POINT()
+    if u.GetCursorPos(C.byref(p)):return p.x-pos[0],p.y-pos[1]
+
+def game():
+    wins=[]
+    @C.WINFUNCTYPE(W.BOOL,W.HWND,W.LPARAM)
+    def visit(hwnd,_):
+        title=C.create_unicode_buffer(300)
+        kind=C.create_unicode_buffer(128)
+        u.GetWindowTextW(hwnd,title,300)
+        u.GetClassNameW(hwnd,kind,128)
+        if u.IsWindowVisible(hwnd) and kind.value=='UnityWndClass' and title.value.strip().lower().replace(' ','') in ('petitplanet','星布谷地'):
+            wins.append(hwnd)
+        return True
+    u.EnumWindows(visit,0)
+    if len(wins)!=1 or u.IsIconic(wins[0]):raise ValueError('请打开星布谷地，保持窗口可见，再点连接')
+    return wins[0]
+
+class Feed:
+    def __init__(self):
+        self.hwnd=game()
+        self.latest=None
+        self.closed=False
+        self.mismatch=False
+        self.capture=WindowsCapture(window_hwnd=self.hwnd,cursor_capture=False,minimum_update_interval=50)
+        @self.capture.event
+        def on_frame_arrived(frame,control):
+            self.latest=(monotonic(),cv.cvtColor(frame.frame_buffer,cv.COLOR_BGRA2BGR))
+        @self.capture.event
+        def on_closed():
+            self.closed=True
+        self.control=self.capture.start_free_threaded()
+
+    def bounds(self,img):
+        self.mismatch=False
+        if self.closed or u.IsIconic(self.hwnd) or u.GetForegroundWindow()!=self.hwnd:return
+        r=W.RECT()
+        if C.windll.dwmapi.DwmGetWindowAttribute(W.HWND(self.hwnd),9,C.byref(r),C.sizeof(r))!=0:return
+        if abs(r.right-r.left-img.shape[1])>2 or abs(r.bottom-r.top-img.shape[0])>2:
+            self.mismatch=True
+            return
+        return r.left,r.top
+
+    def stop(self):
+        if not self.closed:self.control.stop()
+        self.closed=True
+
+class MotionStream:
+    """Track the freshest available frame independently of Tk drawing."""
+    def __init__(self,feed,tracker):
+        self.done=Event()
+        self.result=None
+        def run():
+            prev=0
+            lost=None
+            while not self.done.is_set():
+                item=feed.latest
+                if not item or item[0]==prev:
+                    self.done.wait(.005)
+                    continue
+                prev,img=item
+                try:
+                    delayed=lost is not None and monotonic()-lost>=4
+                    pose=tracker.relock(img) if delayed else tracker.step(img)
+                    lost=None
+                    self.result=(prev,img,pose,None)
+                except Exception as exc:
+                    if lost is None:lost=monotonic()
+                    message=('OpenCV '+str(exc.func)) if isinstance(exc,cv.error) else str(exc)
+                    self.result=(prev,img,None,message[:70])
+                    self.done.wait(.25 if monotonic()-lost>=4 else .035)
+        self.thread=Thread(target=run,daemon=True)
+        self.thread.start()
+    def stop(self):
+        self.done.set()
+        self.thread.join(timeout=1)
+
+class Glass:
+    def __init__(self,root):
+        self.win=tk.Toplevel(root)
+        self.win.withdraw()
+        self.win.overrideredirect(True)
+        self.win.attributes('-topmost',True,'-transparentcolor','#010101','-alpha',.76)
+        self.pad=tk.Canvas(self.win,bg='#010101',highlightthickness=0)
+        self.pad.pack(fill='both',expand=True)
+        self.last=None
+        self.raised_at=0
+    def hide(self):
+        if self.last is not None:self.win.withdraw()
+        self.last=None
+    def show(self,pos,img,shapes,readout='',grid=None,*,shore=None):
+        if not pos:return self.hide()
+        x,y=pos
+        h,w=img.shape[:2]
+        if self.last!=(x,y,w,h):
+            self.win.geometry(f'{w}x{h}+{x}+{y}')
+            self.win.update_idletasks()
+            hwnd=W.HWND(u.GetParent(self.win.winfo_id()))
+            style=u.GetWindowLongW(hwnd,-20)
+            # Only the guide window is layered, non-activating and mouse-transparent.
+            u.SetWindowLongW(hwnd,-20,style|0x080800a0)
+            if u.GetWindowLongW(hwnd,-20)&0x08080020!=0x08080020:
+                raise ValueError('无法设置鼠标穿透，已停用投影')
+            u.ShowWindow(hwnd,4)
+            self.win.deiconify()
+            self.last=(x,y,w,h)
+        if monotonic()-self.raised_at>.4:
+            # Reassert only our passive window, preserving keyboard focus.
+            hwnd=W.HWND(u.GetParent(self.win.winfo_id()))
+            u.SetWindowPos(hwnd,W.HWND(-1),0,0,0,0,0x0013)
+            self.raised_at=monotonic()
+        self.pad.delete('all')
+        for color,pts,fill in shapes:
+            self.pad.create_polygon(*pts.flatten().tolist(),outline=color,width=2,fill=color if fill else '',stipple='gray50' if fill else '')
+        if grid is not None:
+            from coordinates import paint_grid
+            paint_grid(self.pad,grid,w,h,labels=True)
+        if shore is not None:
+            from coast import paint_outline
+            paint_outline(self.pad,shore)
+        self.pad.create_text(w//2,36,text=self.caption+'    ·    Alt+Tab 隐藏',fill='white',font=('Microsoft YaHei UI',12,'bold'))
+        if readout:
+            self.pad.create_rectangle(w//2-335,54,w//2+335,87,fill='#10222b',outline='#7ce3c0')
+            self.pad.create_text(w//2,70,text=readout,fill='white',font=('Microsoft YaHei UI',11,'bold'))
+
