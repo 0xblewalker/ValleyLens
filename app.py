@@ -19,7 +19,7 @@ from hotkeys import Hotkeys
 
 from studio import mount,paint,BG,INK,PANEL,MINT
 
-VERSION='0.6.0'
+VERSION='0.7.2'
 
 def report(stage,detail):
     win=sys.getwindowsversion()
@@ -41,9 +41,11 @@ class App:
         self.previous=self.frame=None
         self.hotkeys=None
         self.hidden=False
-        self.shortcuts=tk.StringVar(value='对齐后按 Ctrl + Alt + PgUp 升层  /  PgDn 降层  /  H 隐藏或显示')
+        self.shortcuts=tk.StringVar(value='对齐后按 Ctrl + Alt + PgUp 升层  /  PgDn 降层  /  H 隐藏或显示  /  B 笔刷校准')
         self.mode=bp.MODES[0]
         self.level=1
+        self.linked=None
+        self.pin_preview=tk.BooleanVar(master=root,value=True)
         self.saved={}
         self.planets={}
         self.grid=tk.BooleanVar(value=False)
@@ -68,9 +70,20 @@ class App:
         self.status.set('投影已隐藏，仍在跟踪。再按 Ctrl + Alt + H 恢复。' if self.hidden
                         else '投影已显示，切回游戏继续。')
 
+    @property
+    def brush_radius(self):
+        radius=getattr(getattr(self.stream,'brush',None),'radius',None)
+        return radius if isinstance(radius,tuple) else None
+
     def shortcut(self,key):
         if not self.feed:return
         if key==3:return self.toggle_overlay()
+        if key==4:
+            item=self.feed.latest
+            if self.stream and not self.hidden and item and self.feed.bounds(item[1]):
+                self.stream.brush_event.set()
+            else:self.status.set('请先对齐并切回游戏，显示投影后再按 Ctrl + Alt + B')
+            return
         if key not in (1,2):return
         floor=1 if self.mode=='逐层堆山' else 0
         n=self.level+(1 if key==1 else -1)
@@ -107,6 +120,7 @@ class App:
             return
         self.name.set(('跨星球 · ' if self.plan[0]!=island else '')+bp.ISLANDS[self.plan[0]]+'图纸  /  '+self.filename)
         self.select(bp.MODES[0] if reset else self.mode)
+        if self.preview.active:self.preview.update()
         if self.plan[0]!=island:note='沿用另一星球的图纸坐标，边界可能不符。'+note
         self.status.set(note+('图纸已载入，选择海岸或友邻中心对齐。' if reset else '已切换星球，请重新对齐。'))
 
@@ -134,6 +148,19 @@ class App:
         elif self.feed:self.status.set('已切换到'+self.caption+'，切回游戏继续。')
         else:self.status.set('逐层堆山包含更高层的地基。顶面模式只显示目标高度等于所选层的格子。')
 
+    def link_views(self):
+        if not self.plan:
+            self.status.set('请先导入图纸，再打开联动预览。')
+            return
+        if self.linked:
+            self.linked.win.deiconify()
+            self.linked.win.lift()
+            return
+        if not self.feed:self.start(plaza.AUTO)
+        if not self.feed:return
+        from linked import Linked
+        self.linked=Linked(self)
+
     def start(self,region):
         if not self.plan:
             self.status.set('请先导入 JSON 或 XLSX 图纸。')
@@ -148,13 +175,13 @@ class App:
         self.region=region
         self.hotkeys=Hotkeys()
         if self.hotkeys.missing:
-            self.shortcuts.set('快捷键被占用  ·  Ctrl + Alt + '+' / '.join(self.hotkeys.missing)+'，可用窗口按钮')
+            self.shortcuts.set('快捷键被占用  ·  Ctrl + Alt + '+' / '.join(self.hotkeys.missing)+'，请关闭冲突程序后重新对齐')
         self.toggle.configure(state='normal')
         self.started=monotonic()
         self.size=None
         self.last=0
         hint='请露出岛角两侧黄线、沿岸台阶或友邻中心橙框'
-        if region==plaza.CENTER:hint='选移动物品，露出橙框两侧及上沿，或花心与白格'
+        if region==plaza.CENTER:hint='鼠标停在花心旁露出白格，或选移动物品露出橙框'
         elif region.endswith('角'):hint='露出横竖黄线和连接台阶'
         elif region.endswith('岸'):hint='露出不同宽度的台阶，鼠标停在平地显示白格'
         self.hint=region+' · 朝北拉远停稳，'+hint
@@ -178,15 +205,18 @@ class App:
         btn.pack(side='right')
 
     def stop(self):
+        if self.linked:self.linked.close()
         self.glass.hide()
         if self.hotkeys:
             self.hotkeys.stop()
             self.hotkeys=None
         self.hidden=False
         self.toggle.configure(text='隐藏投影',state='disabled')
-        self.shortcuts.set('对齐后按 Ctrl + Alt + PgUp 升层  /  PgDn 降层  /  H 隐藏或显示')
+        self.shortcuts.set('对齐后按 Ctrl + Alt + PgUp 升层  /  PgDn 降层  /  H 隐藏或显示  /  B 笔刷校准')
         job,stream,feed=self.job,self.stream,self.feed
         self.job=self.stream=self.feed=self.previous=self.frame=None
+        self.preview.clear()
+        if self.preview.active:self.preview.update()
         if job:job.cancel()
         try:
             if stream:stream.stop()
@@ -201,7 +231,9 @@ class App:
             self.root.destroy()
 
     def tick(self):
-        try:self.update()
+        try:
+            self.update()
+            if self.linked:self.linked.keep_above_game()
         except Exception as exc:
             self.diagnostic+='\n运行中断\n'+report('捕获或跟踪',exc)
             self.stop()
@@ -222,6 +254,7 @@ class App:
             self.size=img.shape
             self.diagnostic+=f'\n首帧 {img.shape[1]} × {img.shape[0]}'
         if self.size!=img.shape:raise ValueError('游戏窗口尺寸已变，请重新对齐。')
+        self.preview.update()
         pos=self.feed.bounds(img)
         if not pos or monotonic()-t>.65:
             self.glass.hide()
@@ -245,8 +278,15 @@ class App:
             h,w=img.shape[:2]
             shore=visible_edges(self.edges,M,w,h) if self.coast.get() else None
             self.glass.caption=self.caption+'  ·  '+self.quality+'  /  '+bp.ISLANDS[self.island]
-            self.glass.show(pos,img,bp.polygons(self.groups,M,img.shape),
-                            grid=M if self.grid.get() else None,shore=shore)
+            self.glass.caption+='  ·  v'+VERSION
+            if monotonic()<self.stream.return_notice:self.glass.caption+='  ·  已按地标复位'
+            elif monotonic()<self.stream.white_notice:self.glass.caption+='  ·  白格已校准'
+            until,msg=self.stream.brush.notice
+            if monotonic()<until:self.glass.caption=msg
+            radius=self.brush_radius
+            self.glass.show(pos,img,bp.polygons(self.groups,M,img.shape,radius),
+                            grid=M if self.grid.get() else None,shore=shore,
+                            revision=(M.tobytes(),radius,self.glass.caption,self.grid.get(),self.coast.get()))
             return
         if self.job and self.job.done():
             job,self.job=self.job,None
@@ -258,8 +298,10 @@ class App:
                     tracker=Follow(self.frame,M)
                     tracker.locked=True
                     tracker.shore_edges=self.edges
+                    tracker.plaza_pool=self.pool
+                    if n==0:tracker.shore_status='友邻中心已锁定'
                     self.stream=MotionStream(self.feed,tracker)
-                    self.quality=k if isinstance(k,str) else ('友邻中心' if not n else ('平面投影' if k else '黄线粗定位，请核对白格'))
+                    self.quality=k if isinstance(k,str) else (('花心白格' if k==81 else '中心橙框') if not n else ('平面投影' if k else '黄线粗定位，请核对白格'))
                     self.status.set(('已对齐。' if k else '黄线粗定位，请先核对白格。')+'切换图层后返回游戏即可。')
                     return
                 self.previous=M.copy()
@@ -298,10 +340,18 @@ if __name__=='__main__':
                                             cells='3400*_,t2:9,20259*_')),encoding='utf8')
                 app.open(p)
                 assert len(app.regions)==10
+                app.views[True].invoke()
+                assert app.preview.active
+                app.views[False].invoke()
                 app.select_level(9)
                 assert app.groups[0][0].sum()==1 and len(app.edges)>500
                 turn=(153,11,154,11) if island=='tafa' else (153,9,154,9)
                 assert turn in set(map(tuple,app.edges))
+        from linked import Linked
+        app.linked=Linked(app)
+        app.linked.win.withdraw()
+        app.linked.draw()
+        app.linked.close()
         app.transparency(65)
         assert abs(app.glass.win.attributes('-alpha')-.35)<.01
         root.update_idletasks()

@@ -75,7 +75,7 @@ def layers(plan,mode,level):
         groups.append((water,WATER,mode=='只看水体'))
     return groups
 
-def polygons(groups,M,shape):
+def polygons(groups,M,shape,brush_radius=None):
     h,w=shape[:2]
     result=[]
     for mask,color,fill in groups:
@@ -84,8 +84,10 @@ def polygons(groups,M,shape):
         centers=project(M,xy)
         xy=xy[((centers>[-.1*w,-.1*h])&(centers<[1.1*w,1.1*h])).all(axis=1)]
         if not len(xy):continue
-        r=.32 if not fill else .44
-        quads=project(M,xy[:,None,:]+[[-r,-r],[r,-r],[r,r],[-r,r]]).reshape(-1,4,2)
+        # Keep the flat water footprint identical in outline and fill modes.
+        r=.42 if color==WATER else .44
+        rx,ry=brush_radius if brush_radius is not None and color==WATER else (r,r)
+        quads=project(M,xy[:,None,:]+[[-rx,-ry],[rx,-ry],[rx,ry],[-rx,ry]]).reshape(-1,4,2)
         result.extend((color,q,fill) for q in quads if np.ptp(q,axis=0).max()<h*.22)
     return result
 

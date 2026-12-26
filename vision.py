@@ -1,4 +1,5 @@
 import cv2 as cv
+from time import monotonic
 import numpy as np
 from lattice import project,lattice,shift
 from ground import fit_motion,spread,translate
@@ -66,7 +67,9 @@ class Follow:
         self.memory=Landmarks()
         self.memory.remember(self.ref,self.M,self.origin)
         self.last_fix='起点'
-        self.check_at=0
+        self.manual_hold=False
+        self.rest_frames=0
+        self.return_notice=0
         self.locked=False
         self.shore_edges=None
         self.shore_pending=None
@@ -78,30 +81,159 @@ class Follow:
         self.level_pending=None
         self.shore_status=''
         self.corner_pending=self.plaza_pending=None
+        self.white_anchor=None
+        self.white_pending=None
+        self.white_active=False
+        self.white_notice=0
+        self.plaza_pool=self.plaza_job=None
+        self.plaza_retry=0
+
+    def commit_drag(self,img,frozen,offset):
+        # Compare several points, so a zoom about the center also invalidates a draft.
+        h,w=img.shape[:2]
+        probes=np.array([[.15*w,.15*h],[w/2,h/2],[.85*w,.85*h]])
+        xy=project(np.linalg.inv(frozen),probes)
+        if np.max(np.linalg.norm(project(np.linalg.inv(self.M),probes)-xy,axis=1))>.14:
+            raise ValueError('镜头或定位已变，请取消后重新拖动')
+        delta=np.asarray(offset,float)
+        if delta.shape!=(2,) or not np.all(delta==np.rint(delta)) or max(abs(delta))>3:
+            raise ValueError('每次最多调整 3 格')
+        corrected=translate(self.M,delta)
+        center=validate(corrected,img.shape)
+        ref=gray(img)
+        memory=Landmarks()
+        memory.remember(ref,corrected,center)
+        # Replace stale local coordinates, retaining separate stops on this trip.
+        memory.fixed=tuple(f for f in self.memory.fixed
+                           if min(np.linalg.norm(f[0]-c) for c in (center,xy[1]))>=4)
+        saved=bool(memory.frames)
+        if saved:memory.fixed=(*memory.fixed[-31:],memory.frames[0])
+        self.clear_pending()
+        self.memory=memory
+        self.M,self.origin,self.ref=corrected,center,ref
+        self.anchor=(ref,corrected.copy())
+        self.travel=self.since_grid=0
+        self.dash_axes[:]=False
+        self.shore_pending=None
+        self.white_notice=self.return_notice=0
+        self.manual_hold=True
+        self.last_fix='手动对齐'
+        return corrected,saved
+
+    def commit_brush(self,img,pose):
+        # Manual snapping may change the water footprint, never a coast axis.
+        if self.shore_edges is not None and self.locked:
+            import coast
+            if len(coast.visible_edges(self.shore_edges,self.M,img.shape[1],img.shape[0]))>=6:
+                from shore_survey import strokes
+                from shore_lock import ledge_offset,align_dashes
+                raw=[]
+                strokes(img,isolated=raw)
+                axes=np.zeros(2,bool)
+                align_dashes(self.M,self.shore_edges,*raw,trusted=axes,local=True)
+                if axes.any() or ledge_offset(self.M,self.shore_edges,raw,img) is not None:
+                    self.since_grid=10
+                    return self.M
+        center=validate(pose,img.shape)
+        ref=gray(img)
+        memory=Landmarks()
+        memory.remember(ref,pose,center)
+        self.clear_pending()
+        self.ref,self.M,self.origin=ref,pose,center
+        self.anchor=(ref,pose.copy())
+        self.memory=memory
+        self.travel=self.since_grid=0
+        self.shore_pending=None
+        self.last_fix='笔刷校准'
+        return pose
+
+    def white_fix(self,img,pose):
+        # Away from the shore, a one-cell cursor disambiguates full and
+        # half-grid crosses. Never infer a whole tile from repeating lines.
+        from brush import measure
+        prior,self.white_pending=self.white_pending,None
+        try:
+            pixel,q,_=measure(img,pose)
+        except ValueError:
+            return
+        delta=q-np.rint(q)
+        if np.max(abs(delta))>.45:return pose,False
+        if self.white_anchor is not None and np.linalg.norm(delta)<.04:return pose,False
+        if prior is None or np.linalg.norm(pixel-prior[0])>2 or np.linalg.norm(delta-prior[1])>.035:
+            self.white_pending=(pixel,delta)
+            return pose,False
+        cell=np.rint(q)
+        corrected=translate(pose,(delta+prior[1])*.5)
+        if self.white_anchor is None:
+            self.white_anchor=(cell,pixel)
+            if np.linalg.norm(delta)<.04:return pose,False
+        else:
+            # Fit a small similarity in tile space, keeping camera perspective.
+            old,point=self.white_anchor
+            v=cell-old
+            if np.linalg.norm(v)>=12:
+                origin=project(np.linalg.inv(pose),[point])[0]
+                u=q-origin
+                a=(u@v)/(v@v)
+                b=(u[1]*v[0]-u[0]*v[1])/(v@v)
+                if abs(a-1)>.019 or abs(b)>.012:return pose,False
+                T=np.array([[a,-b,0],[b,a,0],[0,0,1.]])
+                T[:2,2]=origin-T[:2,:2]@old
+                corrected=pose@T
+        self.origin=validate(corrected,img.shape)
+        self.travel=0
+        self.last_fix='平地白格校准'
+        self.white_active=True
+        self.white_notice=monotonic()+2
+        return corrected,True
 
     def clear_pending(self):
+        self.manual_hold=False
+        self.rest_frames=0
+        self.memory.return_pending=None
+        self.white_anchor=None
+        self.white_pending=None
+        self.white_active=False
+        if self.plaza_job is not None:
+            self.plaza_job.cancel()
+            self.plaza_job=None
+        self.plaza_retry=0
         self.level_pending=self.absolute_pending=self.dash_pending=None
         self.corner_pending=self.plaza_pending=None
         self.shore_status=''
 
     def plaza_fix(self,img,pose):
         from plaza import locate
-        result=locate(img)
+        # The initial alignment was already verified on two distinct frames.
+        # A still camera must not keep replacing that pose with noisy fits.
+        if self.shore_status=='友邻中心已锁定':return pose,False
+        if self.plaza_pool is None:
+            result=locate(img)
+        elif self.plaza_job is None:
+            if monotonic()<self.plaza_retry:return
+            self.plaza_job=self.plaza_pool.submit(locate,img)
+            return pose,False
+        elif not self.plaza_job.done():
+            return pose,False
+        else:
+            job,self.plaza_job=self.plaza_job,None
+            result=job.result()
         prior=self.plaza_pending
         self.plaza_pending=None
-        if result is None:return
+        if result is None:
+            self.plaza_retry=monotonic()+1
+            self.shore_status=''
+            return
         target,row=result
         center=validate(target,img.shape)
         points=[[79,row],[99,row],[89,row+(7 if row==64 else -7)]]
         predicted=project(target,points)
         def error(M):
             return np.max(np.linalg.norm(project(M,points)-predicted,axis=1))
-        locked=self.shore_status=='友邻中心已锁定'
-        if not (locked and error(pose)<img.shape[0]*.002):
-            if prior is None or error(prior)>img.shape[0]*.003:
-                self.plaza_pending=target
-                self.shore_status='友邻中心复核中'
-                return pose,False
+        if prior is None or error(prior)>img.shape[0]*.003:
+            self.plaza_pending=target
+            self.shore_status='友邻中心复核中'
+            return pose,False
         self.shore_status='友邻中心已锁定'
         self.last_fix='友邻中心定位'
         self.travel=0
@@ -135,7 +267,7 @@ class Follow:
         self.origin=origin
         return (target,True) if change else (pose,False)
 
-    def refine_shore(self,img,pose):
+    def refine_shore(self,img,pose,*,moving=False):
         """Two consistent local observations. No scaling or single-line sliding."""
         import coast,shore_lock
         from shore_survey import strokes
@@ -147,6 +279,9 @@ class Follow:
         if self.shore_edges is None:return pose,False
         isolated=[]
         mask,a,b=strokes(img,isolated=isolated)
+        if moving:
+            self.shore_status=''
+            return self.local_shore(img,pose,isolated,previous)
         if self.locked:
             fix=self.corner_fix(img,pose,isolated)
             if fix is not None:return fix
@@ -210,7 +345,16 @@ class Follow:
             self.last_fix='海岸整格纠偏' if whole else '海岸拐角纠偏'
             self.shore_status=self.last_fix
             return corrected,True
-        refined=shore_lock.align_dashes(pose,self.shore_edges,a,b,trusted=self.dash_axes,local=True)
+        return self.local_shore(img,pose,isolated,previous)
+
+    def local_shore(self,img,pose,isolated,previous):
+        import shore_lock
+        ledge=shore_lock.ledge_offset(pose,self.shore_edges,isolated,img)
+        if ledge is not None:
+            self.dash_axes[:]=True
+            refined=translate(pose,ledge)
+        else:
+            refined=shore_lock.align_dashes(pose,self.shore_edges,*isolated,trusted=self.dash_axes,local=True)
         delta=validate(pose,img.shape)-validate(refined,img.shape)
         if self.dash_axes.any():
             self.shore_status='黄线局部对齐' if self.dash_axes.all() else ('黄线锁定左右' if self.dash_axes[0] else '黄线锁定上下')
@@ -231,14 +375,35 @@ class Follow:
         if delta.max()>w*.006:raise ValueError('缩放已锁，请恢复原视角')
         return fixed
 
-    def from_map(self,img,now,check=False):
-        pose=self.memory.search(now,check)
+    def revisit(self,now):
+        """Recover integer cell identity without undoing current sub-cell alignment."""
+        center=validate(self.M,self.shape)
+        target=self.memory.search(now,True,center)
+        if target is None:
+            if self.rest_frames==8 and self.memory.return_pending is None:
+                self.memory.pin(now,self.M,center)
+            return self.M
+        delta=center-validate(target,self.shape)
+        cells=np.rint(delta)
+        if np.max(abs(delta-cells))>.24 or np.max(abs(cells))>2:return self.M
+        # A long straight coast constrains only its perpendicular axis.
+        cells[self.dash_axes]=0
+        if not cells.any():return self.M
+        corrected=translate(self.M,cells)
+        self.origin=validate(corrected,self.shape)
+        self.M,self.ref=corrected,now
+        self.travel=self.since_grid=0
+        self.white_anchor=self.white_pending=None
+        self.memory.hits+=1
+        self.last_fix='地标整格复位'
+        self.return_notice=monotonic()+3
+        return corrected
+
+    def from_map(self,img,now):
+        pose=self.memory.search(now)
         if pose is None:raise ValueError('等待地标连续匹配')
         pose=self.fixed_pose(pose)
         center=validate(pose,img.shape)
-        if check:
-            drift=np.linalg.norm(center-validate(self.M,img.shape))
-            if not .045<drift<.36:raise ValueError('无需小幅纠偏')
         fit=recovery_grid(img,pose)
         if fit is not None:
             w,h=now.shape[::-1]
@@ -260,6 +425,7 @@ class Follow:
 
     def relock(self,img):
         """After a prolonged loss, require distinctive overlap before resuming."""
+        self.clear_pending()
         if img.shape!=self.shape:raise ValueError('窗口尺寸变化')
         now=gray(img)
         try:return self.from_map(img,now)
@@ -291,14 +457,16 @@ class Follow:
         now=gray(img)
         try:
             result=self.advance(img,now)
-            if self.memory.fixed:
-                self.check_at=(self.check_at+1)%48
-                if self.check_at in (0,1):
-                    try:return self.from_map(img,now,True)
-                    except ValueError:return result
             self.memory.pending=None
+            if self.locked and not self.manual_hold and self.rest_frames in (7,8):
+                if self.dash_axes.all() or self.shore_status=='友邻中心已锁定':
+                    if self.rest_frames==8:self.memory.pin(now,result,validate(result,img.shape))
+                else:
+                    try:return self.revisit(now)
+                    except ValueError:return result
             return result
         except ValueError as exc:
+            self.clear_pending()
             if '跟踪丢失' in str(exc):
                 try:return self.recover(img,now)
                 except ValueError:pass
@@ -372,22 +540,49 @@ class Follow:
         motion_reset=False
         self.since_grid+=1
         still=np.median(np.linalg.norm(a-b,axis=1))<=.22
-        if not still:self.clear_pending()
-        pending=any(x is not None for x in (self.corner_pending,self.plaza_pending,self.dash_pending,
+        near=False
+        if self.locked and self.shore_edges is not None:
+            import coast
+            near=len(coast.visible_edges(self.shore_edges,candidate,2*w,2*h))>=6
+        if not still or abs(scale-1)>.001:
+            prior=self.dash_pending
+            self.clear_pending()
+            if near and abs(scale-1)<=.001 and prior is not None and np.linalg.norm(prior)<.4:
+                self.dash_pending=prior
+        else:
+            self.rest_frames+=1
+        if self.manual_hold:return self.M
+        if not near:self.dash_axes[:]=False
+        pending=any(x is not None for x in (self.white_pending,self.corner_pending,self.plaza_pending,self.dash_pending,
                                             self.level_pending,self.absolute_pending))
-        if pending or abs(scale-1)>.008 or self.since_grid>=10 or (self.since_grid>=4 and self.travel>.6) or (fast and np.linalg.norm(seed)>h*.12):
+        if pending or ((near or (still and self.locked)) and self.since_grid>=5) or abs(scale-1)>.008 or self.since_grid>=10 or (self.since_grid>=4 and self.travel>.6) or (fast and np.linalg.norm(seed)>h*.12):
             self.since_grid=0
             priority=False
-            if still and self.locked and self.shore_edges is not None:
+            if near and not still:
+                candidate,motion_reset=self.refine_shore(img,candidate,moving=True)
+                priority=motion_reset or self.dash_axes.any() or self.dash_pending is not None
+            elif still and self.locked and self.shore_edges is not None:
                 pos=validate(candidate,img.shape)
                 if np.all(abs(pos-[89,78])<[18,24]):
                     fix=self.plaza_fix(img,candidate)
                     if fix is not None:
                         candidate,motion_reset=fix
                         priority=True
-                elif pos[0]<40 or pos[0]>128 or pos[1]<24 or pos[1]>104 or pending:
+                elif near or pos[0]<40 or pos[0]>128 or pos[1]<24 or pos[1]>104 or pending:
                     candidate,motion_reset=self.refine_shore(img,candidate)
                     priority=motion_reset or self.dash_axes.any() or self.dash_pending is not None
+            # A plaza lock gives the absolute address, not a permanent veto
+            # on ground measurements outside the raised plaza.
+            plaza_locked=self.shore_status=='友邻中心已锁定'
+            if still and self.locked and not near and not motion_reset and (not priority or plaza_locked):
+                priority=self.white_active
+                fix=self.white_fix(img,candidate)
+                if fix is not None:
+                    candidate,motion_reset=fix
+                    priority=True
+            else:
+                self.white_anchor=None
+                self.white_pending=None
             grid=None if priority else (locked_grid(img,candidate) if self.locked else lattice(img,candidate))
             if grid is not None:
                 P,offset,_=grid
@@ -404,6 +599,10 @@ class Follow:
                 if grid[2]>=16 and delta<step*.22:
                     self.origin=validate(candidate,img.shape)
                     self.travel=0
+        if motion_reset or any(v is not None for v in (self.dash_pending,self.corner_pending,
+                self.plaza_pending,self.plaza_job,self.white_pending,self.level_pending,self.absolute_pending)):
+            self.rest_frames=0
+            self.memory.return_pending=None
         center=validate(candidate,img.shape)
         motion=np.median(np.linalg.norm(a-b,axis=1))
         if motion>.22 or abs(scale-1)>.001 or motion_reset:

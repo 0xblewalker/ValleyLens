@@ -47,34 +47,38 @@ def bind(grid,point,shape,known=FLOWER,raised=False):
     return M
 
 def flower_candidate(img,grid):
-    """Find the orange centre, surrounding gold band and teal pavement."""
+    """Test grid centres for the gold mosaic, green rim and plaza paving."""
     import cv2 as cv
     P,_=grid
     h,w=img.shape[:2]
     hsv=cv.cvtColor(img,cv.COLOR_BGR2HSV)
-    gold=cv.inRange(hsv,(5,45,85),(33,255,255))
-    teal=cv.inRange(hsv,(76,40,55),(111,255,255))
-    step=np.linalg.norm(project(P,[(1,0),(0,0)])[0]-project(P,[(0,0)])[0])
-    radius=max(2,int(.16*step))
-    joined=cv.morphologyEx(gold,cv.MORPH_CLOSE,cv.getStructuringElement(cv.MORPH_ELLIPSE,(2*radius+1,)*2))
-    candidates=[]
-    for contour in cv.findContours(joined,cv.RETR_LIST,cv.CHAIN_APPROX_SIMPLE)[0]:
-        x,y,a,b=cv.boundingRect(contour)
-        if not 1.35*step<a<5.6*step or not .56<b/a<1.23:continue
-        pt=np.array([x+a/2,y+b/2])
-        if not (.12*w<pt[0]<.88*w and .14*h<pt[1]<.86*h):continue
-        center=project(np.linalg.inv(P),[pt])[0]
-        t=np.arange(80)*np.pi/40
-        def fraction(mask,r):
-            u,v=np.rint(project(P,center+r*np.column_stack((np.cos(t),np.sin(t))))).astype(int).T
-            ok=(u>=0)&(u<w)&(v>=0)&(v<h)
-            return np.mean(mask[v[ok],u[ok]]>0) if ok.sum()>40 else 0
-        measures=[fraction(gold,.74),fraction(gold,1.98),fraction(teal,3.8),fraction(teal,4.6)]
-        if min(measures)>.29 and np.mean(measures)>.58:candidates.append((np.mean(measures),pt))
-    if not candidates:return
-    _,best=max(candidates,key=lambda p:p[0])
-    if any(np.linalg.norm(p-best)>.38*step for _,p in candidates):return
-    return best
+    # The mosaic sits ~0.17 cells south of its projected white tile centre.
+    # Short grid fits are most reliable near their observed intersections.
+    xy=np.indices((23,23)).reshape(2,-1).T-11+[.5,.67]
+    uv=project(P,xy)
+    keep=((uv>[.12*w,.14*h])&(uv<[.88*w,.86*h])).all(axis=1)
+    xy,uv=xy[keep],uv[keep]
+    if not len(xy):return
+    angles=np.arange(80)*np.pi/40
+    unit=np.column_stack((np.cos(angles),np.sin(angles)))
+    def ring(radius,gold):
+        sample=xy[:,None,:]+radius*unit
+        px=project(P,sample).reshape(len(xy),-1,2)
+        u,v=np.rint(px).astype(int).transpose(2,0,1)
+        ok=(u>=0)&(u<w)&(v>=0)&(v<h)
+        hue,sat,value=hsv[v.clip(0,h-1),u.clip(0,w-1)].transpose(2,0,1)
+        hit=((hue>=7)&(hue<=33)&(sat>55) if gold else
+             (hue>=34)&(hue<=111)&(sat>36))
+        count=ok.sum(1)
+        return ((hit&ok&(value>52)).sum(1)/np.maximum(count,1))*(count>=54)
+    scores=np.stack([ring(.74,True),ring(1.98,True),ring(2.6,False),
+                     ring(3.8,False),ring(4.6,False)])
+    mean=scores.mean(0)
+    order=np.argsort(-mean)
+    i=order[0]
+    if scores[:,i].min()<.40 or mean[i]<.67:return
+    if len(order)>1 and mean[i]-mean[order[1]]<.07:return
+    return uv[i]
 
 def nudge(M,dx,dy):
     # Offset the projected blueprint in screen grid directions.

@@ -33,6 +33,21 @@ class ProjectorTest(unittest.TestCase):
             M=np.array([[42.,0,-800],[0,42,-750],[0,0,1]])
             self.assertEqual(len(bp.polygons(bp.layers(plan,bp.MODES[0],0),M,(600,800))),5)
 
+    def test_water_footprint(self):
+        M=np.array([[60.,0,100],[0,60.,100],[0,0,1.]])
+        plan=('hexia',np.array([[0,2]]),np.array([[True,False]]))
+        for mode in ('全岛分色','只看水体','本层顶面'):
+            groups=bp.layers(plan,mode,0)
+            shapes=bp.polygons(groups,M,(720,1280))
+            water,=[(q,f) for color,q,f in shapes if color==bp.WATER]
+            q,filled=water
+            np.testing.assert_allclose(q.mean(0),[100,100],atol=.001)
+            np.testing.assert_allclose(np.ptp(q,axis=0),[50.4,50.4],atol=.001)
+            self.assertEqual(filled,mode=='只看水体')
+            for color,hill,_ in shapes:
+                if color!=bp.WATER:
+                    np.testing.assert_allclose(np.ptp(hill,axis=0),[52.8,52.8],atol=.001)
+
     def test_validation(self):
         for cells in ('999999999*_','23660*t1:10','0*_,23660*_','t1:2','23661*_','23660*?'):
             with self.assertRaises(ValueError):self.read(cells=cells)
@@ -146,6 +161,46 @@ class ProjectorTest(unittest.TestCase):
         app.tick()
         self.assertIsNone(app.feed)
         self.assertIn('尺寸',app.status.get())
+
+    def test_preview(self):
+        import tkinter as tk
+        from app import App
+        from unittest.mock import Mock
+        from time import monotonic
+        root=tk.Tk()
+        root.withdraw()
+        app=App(root)
+        self.addCleanup(app.close)
+        app.views[True].invoke()
+        self.read()
+        app.open(self.path)
+        image=np.zeros((720,1280,3),np.uint8)
+        M=np.array([[40.,0.,-200],[0.,40.,-460],[0.,0.,1.]])
+        app.feed=feed=Mock(closed=False,latest=(monotonic(),image),mismatch=False)
+        feed.bounds.return_value=None
+        app.size=None
+        app.grid.set(True)
+        app.stream=stream=Mock(result=(monotonic(),image,M,None))
+        app.update()
+        self.assertEqual((app.preview.photo.width(),app.preview.photo.height()),(507,285))
+        self.assertIn('已对齐',app.readout.get())
+        app.views[False].invoke()
+        self.assertIsNone(app.preview.photo)
+        app.keys[1].invoke()
+        app.views[True].invoke()
+        self.assertIs(stream,app.stream)
+        app.toggle_overlay()
+        app.preview.next=0
+        app.update()
+        self.assertIn('已隐藏',app.readout.get())
+        app.toggle_overlay()
+        stream.result=(monotonic(),image,None,'lost')
+        app.preview.next=0
+        app.update()
+        self.assertIn('等待跟踪',app.readout.get())
+        app.stop()
+        self.assertIsNone(app.preview.photo)
+        feed.stop.assert_called_once()
 
     def test_capture_fallback(self):
         from unittest.mock import MagicMock

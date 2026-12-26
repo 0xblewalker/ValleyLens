@@ -4,7 +4,7 @@ from ctypes import wintypes as W
 from queue import SimpleQueue,Empty
 from threading import Event,Thread
 
-KEYS={1:('PgUp',0x21),2:('PgDn',0x22),3:('H',0x48)}
+KEYS={1:('PgUp',0x21),2:('PgDn',0x22),3:('H',0x48),4:('B',0x42)}
 USER=C.windll.user32
 WM_HOTKEY=0x0312
 MODIFIERS=0x4000|0x0002|0x0001  # no repeat + Ctrl + Alt

@@ -3,6 +3,8 @@ import sys
 from ctypes import wintypes as W
 from time import monotonic
 from threading import Event,Thread
+from queue import SimpleQueue,Empty
+from concurrent.futures import Future
 import tkinter as tk
 from windows_capture import WindowsCapture
 import cv2 as cv
@@ -17,6 +19,14 @@ u.IsWindowVisible.argtypes=[W.HWND]
 u.IsIconic.argtypes=[W.HWND]
 u.GetWindowTextW.argtypes=[W.HWND,W.LPWSTR,C.c_int]
 u.GetClassNameW.argtypes=[W.HWND,W.LPWSTR,C.c_int]
+
+def raise_preview(win,game_hwnd):
+    """Raise only a mapped preview over the foreground game without activation."""
+    if u.GetForegroundWindow()!=game_hwnd or not win.winfo_viewable():return False
+    hwnd=W.HWND(u.GetParent(win.winfo_id()))
+    if not hwnd or u.IsIconic(hwnd):return False
+    # NOMOVE | NOSIZE | NOACTIVATE | NOOWNERZORDER
+    return bool(u.SetWindowPos(hwnd,W.HWND(-1),0,0,0,0,0x0053))
 
 def pointer(pos):
     p=W.POINT()
@@ -98,11 +108,17 @@ class Feed:
         self.capture=None
         if not was_closed:self.control.stop()
 
+from brush import Brush
+
 class MotionStream:
     """Track the freshest available frame independently of Tk drawing."""
     def __init__(self,feed,tracker):
         self.done=Event()
         self.result=None
+        self.edits=SimpleQueue()
+        self.brush_event=Event()
+        self.brush=Brush()
+        self.white_notice=self.return_notice=0
         def run():
             prev=0
             lost=None
@@ -115,15 +131,51 @@ class MotionStream:
                 try:
                     delayed=lost is not None and monotonic()-lost>=4
                     pose=tracker.relock(img) if delayed else tracker.step(img)
+                    self.white_notice=tracker.white_notice
+                    self.return_notice=tracker.return_notice
+                    if self.brush_event.is_set():
+                        self.brush_event.clear()
+                        self.brush.request()
+                    if self.brush.pending is not None:
+                        old=self.brush.radius
+                        try:
+                            corrected=self.brush.check(img,pose)
+                            if corrected is not None:
+                                pose=tracker.commit_brush(img,corrected)
+                                if pose is not corrected:
+                                    self.brush.cycle=None
+                                    self.brush.notice=(monotonic()+5,'海岸优先 · 仅调整水格大小')
+                        except (ValueError,cv.error,np.linalg.LinAlgError):
+                            self.brush.radius=old
+                            self.brush.pending=self.brush.cycle=None
+                            self.brush.notice=(monotonic()+4,'笔刷校准失败，保留原定位')
+                    try:edit=self.edits.get_nowait()
+                    except Empty:edit=None
+                    if edit is not None:
+                        future,frozen,offset=edit
+                        if future.set_running_or_notify_cancel():
+                            try:
+                                pose,saved=tracker.commit_drag(img,frozen,offset)
+                                self.brush.pending=self.brush.cycle=None
+                                self.brush.notice=(monotonic()+3,'手动对齐 · 已记住地标' if saved else '手动对齐 · 地标特征不足')
+                                future.set_result(saved)
+                            except Exception as exc:future.set_exception(exc)
                     lost=None
                     self.result=(prev,img,pose,None)
                 except Exception as exc:
+                    self.brush_event.clear()
+                    self.brush.pending=None
                     if lost is None:lost=monotonic()
                     message=('OpenCV '+str(exc.func)) if isinstance(exc,cv.error) else str(exc)
                     self.result=(prev,img,None,message[:70])
                     self.done.wait(.25 if monotonic()-lost>=4 else .035)
         self.thread=Thread(target=run,daemon=True)
         self.thread.start()
+    def adjust(self,frozen,offset):
+        future=Future()
+        self.edits.put((future,frozen.copy(),tuple(offset)))
+        return future
+
     def stop(self):
         self.done.set()
         self.thread.join(timeout=1)
@@ -138,10 +190,12 @@ class Glass:
         self.pad.pack(fill='both',expand=True)
         self.last=None
         self.raised_at=0
+        self.drawn=None
     def hide(self):
         if self.last is not None:self.win.withdraw()
         self.last=None
-    def show(self,pos,img,shapes,readout='',grid=None,*,shore=None):
+        self.drawn=None
+    def show(self,pos,img,shapes,readout='',grid=None,*,shore=None,revision=None):
         if not pos:return self.hide()
         x,y=pos
         h,w=img.shape[:2]
@@ -162,6 +216,10 @@ class Glass:
             hwnd=W.HWND(u.GetParent(self.win.winfo_id()))
             u.SetWindowPos(hwnd,W.HWND(-1),0,0,0,0,0x0013)
             self.raised_at=monotonic()
+        # Keep the canvas intact between identical poses. Still reassert
+        # window order and check focus above on every update.
+        if revision is not None and revision==self.drawn:return
+        self.drawn=None
         self.pad.delete('all')
         for color,pts,fill in shapes:
             self.pad.create_polygon(*pts.flatten().tolist(),outline=color,width=2,fill=color if fill else '',stipple='gray50' if fill else '')
@@ -175,4 +233,5 @@ class Glass:
         if readout:
             self.pad.create_rectangle(w//2-335,54,w//2+335,87,fill='#10222b',outline='#7ce3c0')
             self.pad.create_text(w//2,70,text=readout,fill='white',font=('Microsoft YaHei UI',11,'bold'))
+        self.drawn=revision
 

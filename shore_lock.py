@@ -216,6 +216,59 @@ def whole_step(H,edges,horizontal,vertical):
     if sum(n>=3 for n in runs.values())<3:return
     return np.array([dx,dy],float)
 
+def grid_supports_ledge(img,H,center,delta):
+    """Only use local white intersections to corroborate a yellow dash."""
+    from lattice import corners
+    pixel,adjacent=project(H,[center,center+[1,0]])
+    pitch=np.linalg.norm(adjacent-pixel)
+    if not 25<pitch<150:return False
+    x,y=np.maximum(0,np.floor(pixel-5*pitch).astype(int))
+    right,bottom=np.ceil(pixel+5*pitch).astype(int)
+    patch=img[y:bottom,x:right]
+    if min(patch.shape[:2])<2*pitch:return False
+    points=corners(patch,pitch,.74)+[x,y]
+    if len(points)<6:return False
+    xy=project(np.linalg.inv(H),points)
+    ok=np.linalg.norm((xy-delta)%1-.5,axis=1)<.085
+    return ok.sum()>=max(6,.35*len(xy)) and min(np.ptp(xy[ok],axis=0))>1.7
+
+def ledge_offset(H,edges,raw,img=None):
+    """A one-tile jog has only two dashes. Require both flanking runs."""
+    if len(raw)!=2 or min(map(len,raw))<1:return
+    inv=np.linalg.inv(H)
+    pts=[project(inv,p)+.5 for p in raw]
+    keys={(int(x),int(y),int(x==u)) for x,y,u,v in edges}
+    votes=[]
+    for d in (0,1):
+        if len(pts[1-d])<6:continue
+        short=pts[d][:,::1-2*d]
+        long=pts[1-d][:,::1-2*d]
+        def key(x,y,v):return (y,x,1-v) if d else (x,y,v)
+        for x,y in set(map(tuple,np.floor(short+[0,.5]).astype(int))):
+            if key(x,y,0) not in keys:continue
+            for sign in (-1,1):
+                residuals=[]
+                for side in (0,1):
+                    u=x+side
+                    direction=sign*(1-2*side)
+                    if not all(key(u,y+k*direction-int(direction<0),1) in keys for k in range(2)):break
+                    distance=(long[:,1]-y)*direction
+                    ok=(distance>.35)&(distance<4.5)&(abs(long[:,0]-u)<.18)
+                    if ok.sum()<3 or np.ptp(distance[ok])<1:break
+                    residuals.append(np.median(long[ok,0]-u))
+                if len(residuals)!=2 or np.ptp(residuals)>.065:continue
+                dx=np.mean(residuals)
+                u,v=(short-[x+dx,y]).T
+                ok=(u>.035)&(u<.965)&(abs(v)<.34)
+                if ok.sum() not in (1,2):continue
+                delta=np.array([dx,np.mean(v[ok])])[::1-2*d]
+                if ok.sum()==1:
+                    center=np.array([x,y-.5])[::1-2*d]
+                    if img is None or not grid_supports_ledge(img,H,center,delta):continue
+                elif not .36<np.ptp(u[ok])<.73 or np.ptp(v[ok])>.046:continue
+                votes.append(delta)
+    if votes and np.max(np.ptp(votes,axis=0))<.07:return np.median(votes,axis=0)
+
 def align_dashes(H,edges,horizontal,vertical,*,trusted=None,local=False):
     """Refine only the two translations after an unambiguous registration."""
     keys={(int(x),int(y),int(x==u)) for x,y,u,v in edges}

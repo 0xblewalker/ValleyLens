@@ -26,7 +26,7 @@ def mark():
         d.line([(x,y+8*np.sin((x-29)*np.pi/80)) for x in range(34,224)],fill=col,width=11)
     return art
 
-def chart(edges,groups):
+def chart(edges,groups,*,raw=False):
     # Scanline parity gives the fill inside the measured construction rim.
     rim=np.zeros((bp.H,bp.W+1),np.uint8)
     for x,y,u,v in edges:
@@ -42,7 +42,7 @@ def chart(edges,groups):
     for mask,color,_ in groups:
         img[np.repeat(np.repeat(mask,3,0),3,1)]=ImageColor.getrgb(color)
     for x,y,u,v in edges:cv.line(img,(3*x,3*y),(3*u,3*v),(121,230,194))
-    return ImageTk.PhotoImage(Image.fromarray(img))
+    return img if raw else ImageTk.PhotoImage(Image.fromarray(img))
 
 def paint(app,empty=False):
     c=app.map
@@ -188,19 +188,27 @@ def mount(a,root):
     a.banner=ImageTk.PhotoImage(scene)
     hero.create_image(0,0,anchor='nw',image=a.banner)
     hero.create_text(30,36,text='谷地投影',fill='#fff5d8',font=(FONT,-32,'bold'),anchor='w')
-    hero.create_text(32,68,text='V A L L E Y   L E N S    /    0.6',fill=MINT,font=('Segoe UI',-11,'bold'),anchor='w')
+    hero.create_text(32,68,text='V A L L E Y   L E N S    /    0.7',fill=MINT,font=('Segoe UI',-11,'bold'),anchor='w')
     a.name.trace_add('write',lambda *_:hero.itemconfigure('filename',text=a.name.get()))
     hero.create_text(32,97,text=a.name.get(),tags='filename',fill='#c5dfe6',font=(FONT,-13),anchor='w')
     upload=Key(root,784,40,134,42,'导入图纸',a.choose,True,'file',scene.crop((784,40,918,82)))
     upload.configure(bg=GOLD)
     left=panel(root,19,134,539,510)
-    text(left,16,12,'全岛预览',INK,15,True)
+    from preview import Preview
+    def show(active):
+        for key,button in a.views.items():
+            button.configure(bg=MINT if key==active else PANEL,fg=BG if key==active else INK)
+        a.readout.set('青色  水体     /     金点  友邻中心')
+        a.preview.switch(active)
+    a.views={on:Key(left,16+on*87,7,82,31,title,lambda v=on:show(v),not on)
+             for on,title in [(False,'全岛图纸'),(True,'游戏预览')]}
     a.readout=tk.StringVar(value='青色  水体     /     金点  友邻中心')
-    text(left,104,14,'',MUTED,12,var=a.readout,width=255)
+    text(left,196,14,'',MUTED,12,var=a.readout,width=172)
     for i,(key,title) in enumerate(bp.ISLANDS.items()):
         a.planets[key]=Key(left,371+i*78,7,73,31,title,lambda k=key:a.switch(k))
     a.map=tk.Canvas(left,width=507,height=420,bg=BG,highlightthickness=0)
     a.map.place(x=16,y=45)
+    a.preview=Preview(a,tk.Canvas(left,bg=BG,highlightthickness=0))
     a.map.bind('<Button-1>',lambda e:a.choose() if not a.plan else None)
     def hover(e):
         x,y=e.x//3,e.y//3
@@ -208,10 +216,11 @@ def mount(a,root):
             _,heights,water=a.plan
             h=int(heights[y,x])
             what='水体' if water[y,x] else '山体' if h else '无施工标记'
-            a.readout.set(f'X {x}    Y {y}      /      '+(f'第 {h+1} 层   ' if h or water[y,x] else '')+what)
+            a.readout.set(f'X{x}  Y{y}  /  '+(f'{h+1}层 ' if h or water[y,x] else '')+what)
     a.map.bind('<Motion>',hover)
     a.map.bind('<Leave>',lambda e:a.readout.set('青色  水体     /     金点  友邻中心'))
-    text(left,16,477,'',MINT,13,True,var=a.count,width=508)
+    text(left,16,477,'',MINT,13,True,var=a.count,width=360)
+    Key(left,383,470,140,32,'联动预览与校准',a.link_views,True)
     right=panel(root,571,134,354,510)
     text(right,18,11,'显示内容',INK,15,True)
     text(right,224,12,'✦    ✧    ✦',GOLD,13)

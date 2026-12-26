@@ -25,15 +25,20 @@ def locked_grid(img,M):
     center=project(np.linalg.inv(M),[[w/2,h/2]])[0]
     pitch=np.linalg.norm(project(M,[center+[1,0]])[0]-[w/2,h/2])
     pts=corners(img,pitch)
-    if len(pts)<12:return
+    if len(pts)<8:return
     xy=project(np.linalg.inv(M),pts)
+    # The plaza's white intersections are one level above the ground.
+    # They cannot be used to translate the whole ground plane.
+    xy=xy[~((xy[:,0]>=78)&(xy[:,0]<=100)&(xy[:,1]>=63)&(xy[:,1]<=92))]
+    if len(xy)<8:return
     residual=xy-np.floor(xy)-.5
     delta=np.median(residual,axis=0)
     # Placement crosses can be half a terrain cell out in both directions.
     # They are not evidence of camera translation.
-    if np.linalg.norm(delta)>.14:return
+    if np.linalg.norm(delta)>.25:return
     good=np.linalg.norm(residual-delta,axis=1)<.065
-    if good.sum()<max(12,len(pts)*.7) or np.min(np.ptp(xy[good],axis=0))<3:return
+    if good.sum()<max(8,len(xy)*.75) or np.min(np.ptp(xy[good],axis=0))<2.8:return
+    if np.linalg.eigvalsh(np.cov(xy[good].T))[0]<.35:return
     return M,-np.median(residual[good],axis=0),int(good.sum())
 
 def lattice(img,M):

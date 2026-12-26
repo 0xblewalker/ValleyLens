@@ -3,7 +3,7 @@ import numpy as np
 import cv2 as cv
 from lattice import project
 
-def locate(img):
+def rectangle(img):
     h,w=img.shape[:2]
     size=h/1080
     hsv=cv.cvtColor(img,cv.COLOR_BGR2HSV)
@@ -78,6 +78,66 @@ def locate(img):
                 ground[:,2]+=pitch*cos/focal*(screen@np.array([0.,g*focal*focal,1.]))
                 return ground,row
 
+def flower_plane(img,grid,point):
+    """Fit visible plaza intersections, then project one step down to terrain."""
+    from coordinates import bind
+    from lattice import corners
+    from vision import validate
+    h,w=img.shape[:2]
+    size=h/1080
+    screen=np.array([[size,0,w/2],[0,size,h/2],[0,0,1.]])
+    top=bind(grid,point,img.shape,raised=True)
+    pitch=np.linalg.norm(np.diff(project(top,[[89,81],[90,81]]),axis=0))
+    if not 56*size<pitch<85*size:return
+    pts=corners(img,pitch)
+    if len(pts)<10:return
+    q=project(np.linalg.inv(top),pts)
+    target=np.floor(q)+.5
+    ok=(np.max(abs(q-target),axis=1)<.08)&(np.max(abs(target-[89,81]),axis=1)<9)
+    if ok.sum()<10 or np.min(np.ptp(target[ok],axis=0))<3:return
+    # Fit the camera to well-spread white intersections. The orange border
+    # prior is useful for small patches but overstates tilt in some views.
+    focal=1975.
+    x,y=((pts[ok]-[w/2,h/2])/size).T
+    u,v=(target[ok]-[89,81]).T
+    one=np.ones_like(x)
+    A=np.vstack((np.column_stack((u,-v,one,0*one)),np.column_stack((v,u,0*one,one))))
+    def fit(g):
+        cos=1/np.hypot(1,focal*g)
+        rhs=np.r_[x/(1+g*y),y/(cos*(1+g*y))]
+        params=np.linalg.lstsq(A,rhs,rcond=None)[0]
+        return np.sqrt(np.mean((A@params-rhs)**2)),g,cos,params
+    best=fit(4.87e-5)
+    if pitch>=69*size and len(x)>=20 and np.linalg.eigvalsh(np.cov([u,v]))[0]>=1.1:
+        measured=min((fit(g*1e-6) for g in range(0,66,2)),key=lambda result:result[0])
+        if measured[0]+.20<best[0] and measured[0]<.9:best=measured
+    error,g,cos,(a,b,c,d)=best
+    if not 58<a<84 or abs(b)>.065*a or error>1.45:return
+    local=np.array([[a,-b,c],[b,a,d],[0,0,1.]])
+    local[:,2]-=local[:,:2]@[89,81]
+    normal=np.array([[1,0,0],[0,1/cos,0],[0,g,1.]])
+    ground=screen@np.linalg.solve(normal,local)
+    ground[:,2]+=np.hypot(a,b)*cos/focal*(screen@np.array([0.,g*focal*focal,1.]))
+    validate(ground,img.shape)
+    return ground
+
+def locate(img):
+    result=rectangle(img)
+    if result is not None:return result
+    # Avoid an expensive grid search on ordinary coastline frames.
+    small=cv.resize(img,(160,90),interpolation=cv.INTER_AREA)
+    hsv=cv.cvtColor(small,cv.COLOR_BGR2HSV)
+    if cv.countNonZero(cv.inRange(hsv,(7,50,53),(33,255,255)))<150:return
+    if cv.countNonZero(cv.inRange(hsv,(34,36,53),(111,255,255)))<500:return
+    from coordinates import grid_scan,flower_candidate
+    try:
+        grid=grid_scan(img)
+        point=flower_candidate(img,grid)
+        if point is None:return
+        H=flower_plane(img,grid,point)
+        if H is not None:return H,81
+    except ValueError:return
+
 AUTO='自动识别'
 CENTER='友邻中心'
 REGIONS=(('西北角','北岸','东北角'),('西岸',CENTER,'东岸'),('西南角','南岸','东南角'))
@@ -89,12 +149,7 @@ def start_match(img,edges,region=AUTO):
         if result is not None:
             H,row=result
             return H,0,row
-        if region==CENTER:
-            from coordinates import grid_scan,flower_candidate,bind
-            grid=grid_scan(img)
-            point=flower_candidate(img,grid)
-            if point is None:raise ValueError('请露出橙框两侧及上沿，或广场花心和白格')
-            return bind(grid,point,img.shape,raised=True),0,grid[1]
+        if region==CENTER:raise ValueError('朝北拉远，鼠标停在花心旁露出白格，或选移动物品露出橙框')
     if region.endswith('岸'):
         # Overlap at the turns. Only restrict the initial search, never tracking.
         x,y=edges[:,:2].T
