@@ -5,7 +5,7 @@ import numpy as np
 def project(M,pts):
     return cv.perspectiveTransform(np.float32(pts).reshape(1,-1,2),M)[0]
 
-def corners(img,step):
+def corners(img,step,threshold=.84):
     # White diamonds mark whole tiles. Thinner crosses midway are half tiles.
     g=cv.cvtColor(img,cv.COLOR_BGR2GRAY)
     factor=67/step
@@ -15,7 +15,7 @@ def corners(img,step):
     y,x=np.mgrid[-11:12,-11:12]
     t=np.maximum(np.clip(2-np.minimum(abs(x),abs(y))*.9,0,1)*.78,np.clip((8-abs(x)-abs(y))/2,0,1))
     r=cv.matchTemplate(g,np.uint8(t*255),cv.TM_CCOEFF_NORMED)
-    y,x=np.where((r==cv.dilate(r,np.ones((13,13),np.uint8)))&(r>.84))
+    y,x=np.where((r==cv.dilate(r,np.ones((13,13),np.uint8)))&(r>threshold))
     if len(x)>250:return np.empty((0,2))
     return (np.column_stack([x,y])+11.5)/factor-.5
 

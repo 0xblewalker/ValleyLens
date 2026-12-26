@@ -5,7 +5,7 @@ from lattice import project,shift
 from coordinates import grid_scan
 from vision import validate
 
-def strokes(im):
+def strokes(im,*,isolated=None):
     h,w=im.shape[:2]
     b,g,r=cv.split(im.astype(np.float32))
     # On snow even yellow turns pale pink. Look for local warm contrast.
@@ -20,6 +20,9 @@ def strokes(im):
     _,labels,s,c=cv.connectedComponentsWithStats(mask)
     x,y,a,b,n=s.T
     keep=(n>12)&(n<520)&(np.maximum(a,b)<55)&(np.minimum(a,b)<=13)&(np.maximum(a,b)>=7)
+    if isolated is not None:
+        # A one-cell ledge may have only one isolated dash beside a bend.
+        isolated.extend((c[keep&(a>1.85*b)],c[keep&(b>1.85*a)]))
     core=keep&(y>=int(.137*h))&(y<int(.87*h))&(x>=int(.02*w))&(x<int(.91*w))
     if (core&(a>1.85*b)).sum()>=8 and (core&(b>1.85*a)).sum()>=8:
         return np.uint8(keep[labels])*255,c[core&(a>1.85*b)],c[core&(b>1.85*a)]
@@ -103,7 +106,12 @@ def locate(im,mask,horiz,vert,edges,allow_grid=True):
     for P in guesses(horiz,vert):
         obs=shore_lock.observations(im,P,mask)
         try:return shore_lock.register(obs,edges,P,0,im.shape)[0]
-        except ValueError:pass
+        except ValueError:
+            # Two narrow ledges can give four connected bends but only
+            # two cross-axis edges. Require one unique continuous match.
+            if len(obs)>=10 and min(sum(d==axis for _,_,d in obs) for axis in (0,1))==2:
+                candidate=short_step(im,mask,P,edges)
+                if candidate is not None:return candidate
     if not allow_grid or min(len(horiz),len(vert))<2:raise ValueError('沿岸移到有几个台阶的拐角')
     try:P,n=grid_scan(im)
     except ValueError:raise ValueError('朝北拉远，鼠标停在黄线旁的平地上显示白格') from None

@@ -1,4 +1,5 @@
 import ctypes as C
+import sys
 from ctypes import wintypes as W
 from time import monotonic
 from threading import Event,Thread
@@ -42,14 +43,44 @@ class Feed:
         self.latest=None
         self.closed=False
         self.mismatch=False
-        self.capture=WindowsCapture(window_hwnd=self.hwnd,cursor_capture=False,minimum_update_interval=50)
-        @self.capture.event
+        self.attempts=[]
+        build=sys.getwindowsversion().build
+        # Optional WGC properties can fail at session startup. Never change
+        # the source window or fall back to capturing the entire desktop.
+        native=build>=26100
+        cursor=False if build>=19041 else None
+        modes=[('系统限帧',False,50)] if native else []
+        if cursor is False:modes.append(('软件限帧',False,None))
+        modes.append(('系统默认',None,None))
+        for mode,cursor,interval in modes:
+            self.mode=mode
+            try:
+                self._start(cursor,interval)
+                return
+            except Exception as exc:
+                self.attempts.append(f'{mode} · {type(exc).__name__} · {exc}')
+                msg=str(exc).lower()
+                if not any(word in msg for word in ('not supported','unsupported','minimum update interval',
+                                                     'cursor capture','不支持','0x80004002','0x80004001')):
+                    break
+        self.capture=None
+        raise RuntimeError('\n'.join(self.attempts))
+
+    def _start(self,cursor,interval):
+        capture=WindowsCapture(window_hwnd=self.hwnd,cursor_capture=cursor,minimum_update_interval=interval)
+        self.capture=capture
+        self.closed=False
+        self.latest=None
+        @capture.event
         def on_frame_arrived(frame,control):
-            self.latest=(monotonic(),cv.cvtColor(frame.frame_buffer,cv.COLOR_BGRA2BGR))
-        @self.capture.event
+            if self.capture is not capture or self.closed:return
+            now=monotonic()
+            if interval is None and self.latest and now-self.latest[0]<.049:return
+            self.latest=(now,cv.cvtColor(frame.frame_buffer,cv.COLOR_BGRA2BGR))
+        @capture.event
         def on_closed():
-            self.closed=True
-        self.control=self.capture.start_free_threaded()
+            if self.capture is capture:self.closed=True
+        self.control=capture.start_free_threaded()
 
     def bounds(self,img):
         self.mismatch=False
@@ -62,8 +93,10 @@ class Feed:
         return r.left,r.top
 
     def stop(self):
-        if not self.closed:self.control.stop()
+        was_closed=self.closed
         self.closed=True
+        self.capture=None
+        if not was_closed:self.control.stop()
 
 class MotionStream:
     """Track the freshest available frame independently of Tk drawing."""

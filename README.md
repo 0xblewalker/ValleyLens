@@ -8,17 +8,25 @@
 
 ## 快速开始
 
-1. Windows 10/11 x64 用户可双击 `ValleyLens-0.5.0.exe`，无需另装 Python。也可以把 JSON 或 XLSX 拖到 EXE 图标上启动。单文件启动时需要解压到系统临时目录，请留出空间并等待几秒。使用源码时请安装 64 位 Python 3.11（含 Tcl/Tk），解压到可写文件夹并双击 `start.cmd`。只有源码版的首次安装需要联网下载依赖。
+1. Windows 10/11 x64 用户可双击 `ValleyLens-0.6.0.exe`，无需另装 Python。也可以把 JSON 或 XLSX 拖到 EXE 图标上启动。单文件启动时需要解压到系统临时目录，请留出空间并等待几秒。使用源码时请安装 64 位 Python 3.11（含 Tcl/Tk），解压到可写文件夹并双击 `start.cmd`。只有源码版的首次安装需要联网下载依赖。
 2. 在 [PetitMaker 谷地工坊](https://github.com/Stry233/PetitMaker) 导出 JSON 存档（petitmaker.map v3）或 Excel 地形图（petitmaker-terrain v1，.xlsx）。点击「导入图纸」选择文件。支持禾夏和塔法，尺寸均为 169 × 140。小地图上悬停可读坐标和目标层数。
 3. 打开游戏的地形改造界面，使用无边框窗口，朝北拉远。鼠标悬停平地露出白格，保持缩放固定。
-4. 点击「海岸对齐并投影」，切回游戏，让多个不同宽度的黄线拐角入镜。也可用「友邻中心对齐并投影」，让广场花心和旁边平地同时入镜。停稳等待两帧复核，匹配成功后会自动显示。
+4. 点「自动识别并投影」或直接点九宫格中的位置，切回游戏停稳，等待两帧复核。四角要同时露出横竖黄线和连接台阶。四岸请露出多个不同宽度的拐角及平地白格。友邻中心可选「移动物品」，露出橙框左右两侧和上沿，或让广场花心与白格入镜。
 5. 核对至少两个相距较远的拐角和附近白格。若位置不符，先停止投影再换一个地标。Alt+Tab 切出隐藏投影，换好图层后切回游戏，点「停止投影」结束捕获。
+
+点选区域只限制初次定位。移动后停稳时会尝试用附近的海岸或友邻中心纠偏。长直线只能校正垂直于岸线的偏移，遇到重复台阶请移动到形状更明显的地方。
 
 ## 导入说明
 
 - Excel 需保留信息表、原始坐标和格值。按[工坊的地形表定义](https://github.com/Stry233/PetitMaker/blob/HEAD/src/io/save/terrain-sheet.ts)识别层号和水体，支持区域图，区域外没有目标。仅按单元格数值读取，不执行公式，水流箭头不影响高度。
 - 分享图请先在谷地工坊中导入并转存 JSON。普通图片、分享链接、建筑、装饰和自定义星球暂不支持。
 - 海图上的薄荷绿线是施工边界，金点是友邻中心。地图上的青色表示水体，实际投影中山上水保留高度底色并加青框。
+
+## 连接问题排查
+
+如果图纸已经在左侧显示，但点击对齐时提示捕获启动失败，请使用 0.6.0 版。该版本会根据系统版本选择捕获参数，遇到不支持的选项时尝试简化设置。始终只请求捕获选中的游戏窗口。
+
+在右下角点击「诊断信息」，预览内容并检查是否包含个人信息，再点「复制诊断信息」。反馈时请附上尝试的定位方式、游戏窗口模式和出现问题前的操作。无需上传个人图纸、UID 或完整桌面截图。程序不会自动发送诊断信息。
 
 ## 透明度和快捷键
 
@@ -49,7 +57,7 @@
 ## 定位和局限
 
 - 所有图层使用同一个平地投影。颜色表示目标高度。高地顶面会有透视偏移，不能保证照着山顶逐格点击都准确。
-- 禾夏使用玩家核对的 564 段施工边界。塔法的 568 段为根据模板差异推算的实验数据，尚未实机核验。两者都以 X89、Y81 为花心候选。可对照 [禾夏模板](https://github.com/Stry233/PetitMaker/blob/HEAD/src/config/maps/hexia.json) 和 [塔法模板](https://github.com/Stry233/PetitMaker/blob/HEAD/src/config/maps/tafa.json)。
+- 禾夏使用玩家核对的 564 段施工边界。塔法的 568 段以模板差异推算为主，东北角已根据玩家截图调整，仍需实机复核。禾夏友邻中心外圈格心范围为 X79–99、Y64–91，花心参考点为 X89、Y81。塔法暂沿用这组坐标，需要实机核对。可对照 [禾夏模板](https://github.com/Stry233/PetitMaker/blob/HEAD/src/config/maps/hexia.json) 和 [塔法模板](https://github.com/Stry233/PetitMaker/blob/HEAD/src/config/maps/tafa.json)。
 - 白格不足时可能进入黄线粗定位。直线或重复台阶不足以确定全岛位置。缓慢平移镜头，避免旋转和变焦。跟踪中断时返回之前经过的地标，或再次点击对齐。
 - 游戏更新、遮挡、截图权限或独占全屏都可能影响检测。遇到错位请停止使用并重新定位。
 
@@ -77,7 +85,7 @@ py -3.11 -m venv .venv
 ```powershell
 .\.venv\Scripts\python.exe -m pip install pyinstaller==6.22.3
 .\.venv\Scripts\python.exe build.py
-Start-Process -FilePath .\dist\ValleyLens-0.5.0.exe -ArgumentList '--self-test' -Wait -PassThru | Select-Object ExitCode
+Start-Process -FilePath .\dist\ValleyLens-0.6.0.exe -ArgumentList '--self-test' -Wait -PassThru | Select-Object ExitCode
 ```
 
 项目原创代码采用 MIT 许可。游戏、编辑器及玩家图纸归各自权利人所有。

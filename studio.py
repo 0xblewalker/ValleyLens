@@ -4,6 +4,7 @@ import cv2 as cv
 import numpy as np
 from PIL import Image,ImageTk,ImageDraw,ImageColor
 import blueprint as bp
+import plaza
 
 BG='#0c1c27'
 PANEL='#203b4a'
@@ -187,7 +188,7 @@ def mount(a,root):
     a.banner=ImageTk.PhotoImage(scene)
     hero.create_image(0,0,anchor='nw',image=a.banner)
     hero.create_text(30,36,text='谷地投影',fill='#fff5d8',font=(FONT,-32,'bold'),anchor='w')
-    hero.create_text(32,68,text='V A L L E Y   L E N S    /    0.5',fill=MINT,font=('Segoe UI',-11,'bold'),anchor='w')
+    hero.create_text(32,68,text='V A L L E Y   L E N S    /    0.6',fill=MINT,font=('Segoe UI',-11,'bold'),anchor='w')
     a.name.trace_add('write',lambda *_:hero.itemconfigure('filename',text=a.name.get()))
     hero.create_text(32,97,text=a.name.get(),tags='filename',fill='#c5dfe6',font=(FONT,-13),anchor='w')
     upload=Key(root,784,40,134,42,'导入图纸',a.choose,True,'file',scene.crop((784,40,918,82)))
@@ -237,10 +238,15 @@ def mount(a,root):
     a.slider.set(24)
     a.slider.place(x=116,y=322,width=219,height=16)
     panel(right,18,354,318,1,'#315061')
-    Key(right,17,368,319,43,'海岸对齐并投影',lambda:a.start(False),True,'shore')
-    Key(right,17,418,319,40,'友邻中心对齐并投影',lambda:a.start(True),icon='center')
-    stop=Key(right,17,465,319,32,'停止投影',a.stop)
+    a.regions={}
+    for i,row in enumerate(plaza.REGIONS):
+        for j,name in enumerate(row):
+            a.regions[name]=Key(right,17+j*108,361+i*34,103,30,name,
+                                lambda region=name:a.start(region))
+    a.regions[plaza.AUTO]=Key(right,17,465,210,34,'自动识别并投影',lambda:a.start(plaza.AUTO),True,'shore')
+    stop=Key(right,233,465,103,34,'停止投影',a.stop)
     stop.configure(bg=CARD,fg='#ffac9b')
-    text(root,22,651,'',INK,14,var=a.status,width=900)
-    text(root,22,676,'',MUTED,12,var=a.shortcuts,width=900)
+    text(root,22,651,'',INK,14,var=a.status,width=780)
+    text(root,22,676,'',MUTED,12,var=a.shortcuts,width=780)
+    Key(root,812,655,112,34,'诊断信息',a.show_report)
     a.switch('hexia')

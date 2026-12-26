@@ -33,7 +33,190 @@ def observations(img,P,mask=None):
     degree=Counter(p for e in edges for p in ends(e))
     return {e for e in edges if all(degree[p]<=2 for p in ends(e))}
 
-def align_dashes(H,edges,horizontal,vertical):
+def level_coast(img,H,edges,raw):
+    """Near-nadir only. Fit screen -> map similarity to dash normals on both axes."""
+    if min(map(len,raw))<6:return
+    h,w=img.shape[:2]
+    inv=np.linalg.inv(H)
+    center=project(inv,[[w/2,h/2]])[0]
+    unit=project(H,center+np.eye(2))-[w/2,h/2]
+    pitch=np.linalg.norm(unit[0])
+    if not .045*h<pitch<.08*h or np.max(abs(unit/pitch-np.eye(2)))>.065:return
+    keys={(int(x),int(y),int(x==u)) for x,y,u,v in edges}
+    rows=[];targets=[];old=[];groups=[]
+    for d,pts in enumerate(raw):
+        q=project(inv,pts)+.5
+        axis=1-d
+        residual=q[:,axis]-np.rint(q[:,axis])
+        q[:,axis]=np.rint(q[:,axis])
+        valid=np.array([(x,y,d) in keys for x,y in np.floor(q).astype(int)])
+        valid&=abs(residual)<.43
+        if valid.sum()<6:return
+        u,v=(pts[valid]-[w/2,h/2]).T/pitch
+        one=np.ones_like(u)
+        rows.extend(np.column_stack((u,v,one,0*one) if d else (v,-u,0*one,one)))
+        targets.extend(q[valid,axis]-.5)
+        old.extend(residual[valid])
+        groups.extend([d]*len(u))
+    A=np.array(rows);target=np.array(targets);groups=np.array(groups)
+    weight=np.ones(len(A))
+    for _ in range(5):
+        c,s,x,y=np.linalg.lstsq(A*weight[:,None],target*weight,rcond=None)[0]
+        err=abs(A@[c,s,x,y]-target)
+        weight=np.minimum(1.,.025/np.maximum(err,1e-6))
+    if abs(np.hypot(c,s)-1)>.016 or abs(s)>.055 or c<0:return
+    # Keep the locked centre pitch. A short vertical run alone is a poor
+    # estimate of scale across the full width of the viewport.
+    c,s=np.array([c,s])/np.hypot(c,s)
+    intercept=target-A[:,:2]@[c,s]
+    x,y=[np.median(intercept[groups==d]) for d in (1,0)]
+    err=abs(A@[c,s,x,y]-target)
+    good=err<.048
+    for d in (0,1):
+        subset=good&(groups==d)
+        if subset.sum()<max(6,.72*(groups==d).sum()):return
+        if np.ptp(A[subset,1])<4 or np.ptp(target[subset])<1:return
+    if good.sum()<22 or np.ptp(target[good])<2:return
+    if np.quantile(abs(np.array(old)[good]),.85)<.085:return
+    if np.ptp(np.array(old)[good])<.115:return
+    T=np.array([[c,s,0.],[-s,c,0.],[0.,0.,pitch]])/pitch
+    T[:2,2]=[x,y]-T[:2,:2]@[w/2,h/2]
+    pose=np.linalg.inv(T)
+    try:validate(pose,img.shape)
+    except ValueError:return
+    # Check independent terrain intersections before removing perspective.
+    from lattice import corners
+    points=corners(img,pitch,.69)
+    if len(points)<8:return
+    phase=project(T,points)%1-.5
+    aligned=np.linalg.norm(phase,axis=1)<.105
+    if aligned.sum()<max(8,.5*len(points)):return
+    return pose
+
+def absolute_offset(img,H,edges,mask,raw):
+    """Recover the map origin from the full boundary, independent of tracked XY."""
+    from shore_survey import read_edges
+    inv=np.linalg.inv(H)
+    phase=[]
+    for axis,points in enumerate(raw[::-1]):
+        if not 3<=len(points)<=400:return
+        # Consensus modulo one tile includes the half-cell centre convention.
+        q=project(inv,points)[:,axis]+.5
+        diff=(q[None,:]-q[:,None]+.5)%1-.5
+        agree=abs(diff)<.075
+        j=agree.sum(axis=1).argmax()
+        if agree[j].sum()<max(3,len(q)*.28):return
+        phase.append((q[j]+np.median(diff[j,agree[j]])+.5)%1-.5)
+    snapped=shift(H,-np.array(phase))
+    seen=read_edges(img,mask,snapped)
+    if not 12<=len(seen)<=150:return
+    try:
+        pose,n,_=register(seen,edges,shift(snapped,[.5,.5]),0,img.shape)
+    except ValueError:return
+    if n<max(12,.67*len(seen)):return
+    offset=validate(H,img.shape)-validate(pose,img.shape)
+    dx,dy=np.rint(offset-phase).astype(int)
+    hit={(int(x)+dx,int(y)+dy,int(x==u)) for x,y,u,v in edges}&seen
+    # Reject disconnected HUD fragments and single right angles.
+    ends=[set(),set()]
+    for x,y,d in hit:
+        ends[d].update(((x,y),(x+1-d,y+d)))
+    bends=ends[0]&ends[1]
+    if len(bends)<4 or np.ptp(list(bends),axis=0).max()<4:return
+    # Only refine the phase with dashes that sit on the winning contour.
+    refined=align_dashes(pose,edges,*raw)
+    return validate(H,img.shape)-validate(refined,img.shape)
+
+def terrace_offset(img,H,edges,horizontal,vertical):
+    """Resolve a fractional slip along a coast using separated one-tile steps."""
+    from lattice import corners
+    inv=np.linalg.inv(H)
+    h,w=img.shape[:2]
+    origin=project(inv,[[w/2,h/2]])[0]
+    pitch=np.linalg.norm(project(H,[origin+[1,0]])[0]-[w/2,h/2])
+    if not 25<pitch<150:return
+    keys={(int(x),int(y),int(x==u)) for x,y,u,v in edges}
+    if min(len(horizontal),len(vertical))<2:return
+    pts=[project(inv,p)+.5 for p in (horizontal,vertical)]
+    for d in (0,1):
+        # Work in coordinates along the short ledge and along the main run.
+        if len(pts[1-d])<6:continue
+        short=pts[d] if not d else pts[d][:,::-1]
+        long=pts[1-d] if not d else pts[1-d][:,::-1]
+        def key(x,y,v):return (y,x,1-v) if d else (x,y,v)
+        votes=[]
+        for u,v in short:
+            x=int(np.floor(u))
+            if not .12<u-x<.88:continue
+            for y in (int(np.floor(v)),int(np.ceil(v))):
+                if not .15<abs(v-y)<.78 or key(x,y,0) not in keys:continue
+                if not any(key(x,y-k,1) in keys and key(x+1,y-1+k,1) in keys for k in (0,1)):continue
+                votes.append((x,y,v-y))
+        if len(votes)<2:continue
+        groups=[]
+        for _,_,offset in votes:
+            group={(x,y):z for x,y,z in votes if abs(z-offset)<.075}
+            if len(group)<2 or np.ptp([y for x,y in group])<3:continue
+            groups.append(np.median(list(group.values())))
+        if not groups or np.ptp(groups)>.09:continue
+        dy=np.median(groups)
+        across=[]
+        for u,v in long:
+            x=round(float(u))
+            if abs(u-x)<.13 and key(x,int(np.floor(v-dy)),1) in keys:
+                across.append((u-x,v))
+        if len(across)<6 or np.ptp([v for _,v in across])<3:continue
+        delta=np.array([np.median([x for x,_ in across]),dy])
+        if d:delta=delta[::-1]
+        # The corners fix the sub-cell phase, never the ambiguous row number.
+        hits=corners(img,pitch,.69)
+        if len(hits)<8:return
+        xy=project(inv,hits)
+        residual=(xy-delta)%1-.5
+        good=np.linalg.norm(residual,axis=1)<.085
+        if good.sum()<max(8,.4*len(xy)) or min(np.ptp(xy[good],axis=0))<2.8:return
+        cells=np.floor(xy[good]-delta)
+        cells-=cells.mean(axis=0)
+        if np.linalg.eigvalsh(cells.T@cells/len(cells))[0]<.28:return
+        if np.linalg.norm(np.linalg.lstsq(cells,residual[good],rcond=None)[0],2)>.02:return
+        return delta+np.median(residual[good],axis=0)
+
+def whole_step(H,edges,horizontal,vertical):
+    """Resolve a one-row/column slip from two visible, connected steps."""
+    if min(len(horizontal),len(vertical))<2:return
+    inv=np.linalg.inv(H)
+    keys={(int(x),int(y),int(x==u)) for x,y,u,v in edges}
+    observed=set()
+    for d,points in enumerate((horizontal,vertical)):
+        q=project(inv,points)+.5
+        if d:q=q[:,::-1]
+        for along,across in q:
+            i,j=int(np.floor(along)),round(float(across))
+            if abs(across-j)<.105 and .06<along-i<.94:
+                observed.add((j,i,1) if d else (i,j,0))
+    if len(observed)<14:return
+    scores=[]
+    for dx in (-1,0,1):
+        for dy in (-1,0,1):
+            hits={(x-dx,y-dy,d) for x,y,d in observed if (x-dx,y-dy,d) in keys}
+            turns=0
+            for x,y,d in hits:
+                if d:
+                    turns+=int(any((x-1,y+k,0) in hits and (x,y+1-k,0) in hits for k in (0,1)))
+                else:
+                    turns+=int(any((x+k,y-1,1) in hits and (x+1-k,y,1) in hits for k in (0,1)))
+            scores.append((len(hits)+4*turns,dx,dy,turns,hits))
+    scores.sort(key=lambda s:s[0],reverse=True)
+    score,dx,dy,turns,hits=scores[0]
+    if abs(dx)+abs(dy)!=1 or turns<2 or score-scores[1][0]<5:return
+    if len(hits)<.64*len(observed):return
+    # Demand three separate runs normal to the proposed correction.
+    d=int(bool(dx))
+    runs=Counter((x if d else y) for x,y,v in hits if v==d)
+    if sum(n>=3 for n in runs.values())<3:return
+    return np.array([dx,dy],float)
+
+def align_dashes(H,edges,horizontal,vertical,*,trusted=None,local=False):
     """Refine only the two translations after an unambiguous registration."""
     keys={(int(x),int(y),int(x==u)) for x,y,u,v in edges}
     correction=np.zeros(2)
@@ -44,12 +227,14 @@ def align_dashes(H,edges,horizontal,vertical):
         error=xy[:,axis]-np.rint(xy[:,axis])
         xy[:,axis]=np.rint(xy[:,axis])
         valid=np.array([(x,y,direction) in keys for x,y in np.floor(xy).astype(int)])
-        valid &= abs(error)<.16
+        valid &= abs(error)<(.4 if local else .16)
         if valid.sum()<6:continue
         median=np.median(error[valid])
         good=valid & (abs(error-median)<.035)
         if good.sum()<max(6,.7*valid.sum()) or np.ptp(xy[good,direction])<2:continue
+        if abs(median)>=.16 and (good.sum()<9 or np.ptp(xy[good,direction])<4):continue
         correction[axis]=-np.median(error[good])
+        if trusted is not None:trusted[axis]=True
     return shift(H,correction)
 
 def match(img,edges,grid=None):

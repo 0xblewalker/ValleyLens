@@ -78,6 +78,16 @@ class ProjectorTest(unittest.TestCase):
             frame=np.zeros((600,900,3),np.uint8)
             with self.assertRaises(ValueError):shore_lock.match(frame,edges)
 
+    def test_tafa_northeast_steps(self):
+        # Player screenshot: east one, south two, then east onto the long side.
+        tafa=set(map(tuple,bp.boundary('tafa')))
+        hexia=set(map(tuple,bp.boundary('hexia')))
+        inset={(153,9,153,10),(153,10,153,11),(153,11,154,11)}
+        old={(153,9,154,9),(154,9,154,10),(154,10,154,11)}
+        self.assertTrue(inset<=tafa and old<=hexia)
+        self.assertFalse((old & tafa) or (inset & hexia))
+        self.assertTrue({(152,9,153,9),(154,11,154,12)}<=tafa & hexia)
+
     def test_placement_grid(self):
         pts=np.indices((6,6)).reshape(2,-1).T*40.
         with patch('lattice.corners',return_value=pts+[2,4]):
@@ -136,6 +146,44 @@ class ProjectorTest(unittest.TestCase):
         app.tick()
         self.assertIsNone(app.feed)
         self.assertIn('尺寸',app.status.get())
+
+    def test_capture_fallback(self):
+        from unittest.mock import MagicMock
+        from types import SimpleNamespace
+        import screen
+        captures=[MagicMock() for _ in range(3)]
+        for index,cap in enumerate(captures):
+            cap.event.side_effect=lambda f,owner=cap:setattr(owner,f.__name__,f)
+            if index<2:
+                cap.start_free_threaded.side_effect=RuntimeError('Capture session threw an exception: Graphics capture error: Setting is not supported')
+        with patch('screen.game',return_value=456),patch('screen.WindowsCapture',side_effect=captures) as create,patch('screen.sys.getwindowsversion',return_value=SimpleNamespace(build=26100)):
+            f=screen.Feed()
+            self.assertEqual([c.kwargs['minimum_update_interval'] for c in create.call_args_list],[50,None,None])
+            self.assertEqual([c.kwargs['cursor_capture'] for c in create.call_args_list],[False,False,None])
+            self.assertTrue(all(c.kwargs['window_hwnd']==456 for c in create.call_args_list))
+            captures[0].on_closed()
+            self.assertFalse(f.closed)
+            self.assertEqual(len(f.attempts),2)
+            frame=SimpleNamespace(frame_buffer=np.zeros((30,30,4),np.uint8))
+            with patch('screen.monotonic',side_effect=[1,1.02,1.06]):
+                captures[2].on_frame_arrived(frame,None)
+                captures[2].on_frame_arrived(frame,None)
+                self.assertEqual(f.latest[0],1)
+                captures[2].on_frame_arrived(frame,None)
+                self.assertEqual(f.latest[0],1.06)
+            f.stop()
+
+    def test_capture_denied(self):
+        import screen
+        from app import report
+        message='Capture session threw an exception: Graphics capture error: Access denied (0x80070005)'
+        with patch('screen.game',return_value=456),patch('screen.WindowsCapture',side_effect=RuntimeError(message)) as create:
+            with self.assertRaisesRegex(RuntimeError,'80070005'):screen.Feed()
+            self.assertEqual(create.call_count,1)
+        result=report('test',message+'\nUID: 123456789\nC:\\Users\\example\\demo.xlsx')
+        self.assertIn('80070005',result)
+        self.assertNotIn('123456789',result)
+        self.assertNotIn('example',result)
 
     def test_no_frames(self):
         from app import App
