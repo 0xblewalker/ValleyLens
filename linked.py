@@ -72,12 +72,21 @@ class Linked:
         for i,(key,title,d) in enumerate([('Left','←',(-1,0)),('Up','↑',(0,-1)),('Down','↓',(0,1)),('Right','→',(1,0))]):
             Key(w,230+49*i,501,44,36,title,lambda v=d:self.nudge(v))
             w.bind('<'+key+'>',lambda e,v=d:self.nudge(v))
+        if app.island=='tafa':
+            Key(w,831,449,214,36,'修订塔法黄线',self.edit_shore)
         self.freeze_key=Key(w,557,499,132,40,'拖动校准',self.freeze)
         self.cancel_key=Key(w,701,499,118,40,'取消调整',self.cancel)
         self.apply_key=Key(w,831,499,214,40,'确认并跟随',self.apply,True)
         w.bind('<Escape>',lambda e:self.cancel())
         self.controls()
         self.timer=w.after(0,self.tick)
+
+    def edit_shore(self):
+        from local_shore import editor
+        if self.future or self.offset.any():
+            self.message.set('请先确认或取消图纸调整，再修订黄线。')
+            return
+        editor(self,self.draft or self.live)
 
     def set_pin(self):
         self.win.attributes('-topmost',self.app.pin_preview.get())

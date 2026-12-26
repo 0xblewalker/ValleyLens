@@ -19,7 +19,7 @@ from hotkeys import Hotkeys
 
 from studio import mount,paint,BG,INK,PANEL,MINT
 
-VERSION='0.7.2'
+VERSION='0.7.3'
 
 def report(stage,detail):
     win=sys.getwindowsversion()
@@ -106,6 +106,9 @@ class App:
     def switch(self,island,reset=False):
         if not reset and self.plan and self.island==island:return
         edges=bp.boundary(island)
+        if island=='tafa' and not getattr(self,'testing',False):
+            import local_shore
+            edges=local_shore.load(edges)
         self.stop()
         self.island,self.edges=island,edges
         for key,b in self.planets.items():
@@ -264,7 +267,7 @@ class App:
         if self.stream:
             if self.hidden:return
             item=self.stream.result
-            if not item or monotonic()-item[0]>.65:
+            if not item or (not item[3] and monotonic()-item[0]>.65):
                 self.glass.hide()
                 return
             _,img,M,error=item
@@ -331,6 +334,7 @@ if __name__=='__main__':
     if sys.argv[1:]==['--self-test']:root.withdraw()
     app=App(root)
     if sys.argv[1:]==['--self-test']:
+        app.testing=True
         from tempfile import TemporaryDirectory
         import json
         with TemporaryDirectory() as tmp:

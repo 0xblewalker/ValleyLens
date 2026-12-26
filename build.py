@@ -19,7 +19,7 @@ def build():
     (work/'Notices.txt').write_text('\n\n'.join(notices),encoding='utf8')
     mark().save(work/'valley.ico')
     run([sys.executable,'-m','PyInstaller','--noconfirm','--onefile','--windowed','--noupx',
-         '--icon',str(work/'valley.ico'),'--name','ValleyLens-0.7.2','--specpath','build','--add-data',str(base/'boundaries.json')+';.',
+         '--icon',str(work/'valley.ico'),'--name','ValleyLens-0.7.3','--specpath','build','--add-data',str(base/'boundaries.json')+';.',
          '--add-data',str(work/'Notices.txt')+';.','--hidden-import','PIL._tkinter_finder',
          '--exclude-module','matplotlib','--exclude-module','pytest','app.py'],cwd=base,check=True)
 

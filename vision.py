@@ -518,25 +518,23 @@ class Follow:
         mask=np.zeros_like(now)
         mask[int(h*.16):int(h*.82),int(w*.16):int(w*.84)]=255
         p=cv.goodFeaturesToTrack(self.ref,260,.012,9,mask=mask)
-        fail=ValueError('跟踪丢失，投影已隐藏')
-        if p is None or len(p)<15:raise fail
         seed=pan_seed(self.ref,now)
-        fast=seed is not None and np.linalg.norm(seed)>4
-        opts=dict(winSize=(21,21),maxLevel=2 if fast else 3)
-        if fast:
-            opts['flags']=cv.OPTFLOW_USE_INITIAL_FLOW
-        q,s,e=cv.calcOpticalFlowPyrLK(self.ref,now,p,p+seed if fast else None,**opts)
-        back,t,_=cv.calcOpticalFlowPyrLK(now,self.ref,q,p.copy() if fast else None,**opts)
-        ok=(s&t).ravel().astype(bool)&(np.linalg.norm(p-back,axis=2).ravel()<.9)&(e.ravel()<18)
-        if ok.sum()<max(14,len(p)*.47):raise fail
-        a,b=p[ok,0],q[ok,0]
-        fit=fit_motion(self.M,a,b,now.shape,locked=self.locked)
-        if fit is None:raise fail
+        try:
+            a,b,fit,fast=self.flow(now,p,seed)
+        except ValueError:
+            if not self.locked:raise
+            # A bright grid can monopolize the global corner threshold.
+            points=[]
+            for row in np.linspace(.15,.62,5):
+                for col in np.linspace(.09,.79,7):
+                    x,y=int(w*col),int(h*row)
+                    tile=self.ref[y:y+int(.12*h),x:x+int(.12*w)]
+                    if tile.std()<2:continue
+                    corners=cv.goodFeaturesToTrack(tile,8,.025,8)
+                    if corners is not None:points.append(corners+np.float32([x,y]))
+            if not points:raise
+            a,b,fit,fast=self.flow(now,np.concatenate(points),seed)
         candidate,inliers,scale=fit
-        if inliers.mean()<.67 or spread(a[inliers],now.shape)<.036:raise fail
-        movement=np.median((b-a)[inliers],axis=0)
-        if not .89<scale<1.12 or np.linalg.norm(movement)>(.40 if fast else .21)*w:raise fail
-        if fast and np.linalg.norm(movement-seed)>max(7,h*.035):raise fail
         motion_reset=False
         self.since_grid+=1
         still=np.median(np.linalg.norm(a-b,axis=1))<=.22
@@ -615,3 +613,24 @@ class Follow:
                 self.memory.remember(now,candidate,center)
         return self.M
 
+    def flow(self,now,p,seed):
+        h,w=now.shape
+        fail=ValueError('跟踪丢失，投影已隐藏')
+        if p is None or len(p)<15:raise fail
+        fast=seed is not None and np.linalg.norm(seed)>4
+        opts=dict(winSize=(21,21),maxLevel=2 if fast else 3)
+        if fast:
+            opts['flags']=cv.OPTFLOW_USE_INITIAL_FLOW
+        q,s,e=cv.calcOpticalFlowPyrLK(self.ref,now,p,p+seed if fast else None,**opts)
+        back,t,_=cv.calcOpticalFlowPyrLK(now,self.ref,q,p.copy() if fast else None,**opts)
+        ok=(s&t).ravel().astype(bool)&(np.linalg.norm(p-back,axis=2).ravel()<.9)&(e.ravel()<18)
+        if ok.sum()<max(14,len(p)*.47):raise fail
+        a,b=p[ok,0],q[ok,0]
+        fit=fit_motion(self.M,a,b,now.shape,locked=self.locked)
+        if fit is None:raise fail
+        candidate,inliers,scale=fit
+        if inliers.mean()<.67 or spread(a[inliers],now.shape)<.036:raise fail
+        movement=np.median((b-a)[inliers],axis=0)
+        if not .89<scale<1.12 or np.linalg.norm(movement)>(.40 if fast else .21)*w:raise fail
+        if fast and np.linalg.norm(movement-seed)>max(7,h*.035):raise fail
+        return a,b,fit,fast
